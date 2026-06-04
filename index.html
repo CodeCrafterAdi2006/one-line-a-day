@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>One Line a Day</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #2c2c2c;
+            color: white;
+            font-family: 'Courier New', Courier, monospace;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+        canvas {
+            border: 4px solid #444;
+            box-shadow: 0 0 20px rgba(0,0,0,0.5);
+            background-color: #333;
+        }
+        .ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            pointer-events: none;
+            text-shadow: 2px 2px 2px rgba(0,0,0,0.8);
+        }
+        .message {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0,0,0,0.8);
+            padding: 20px;
+            text-align: center;
+            border-radius: 10px;
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div class="ui">
+        <div id="seed">Seed: 0</div>
+        <div id="enemies" style="color: #ffb6c1;">Enemies: 0</div>
+    </div>
+    <div id="gameover" class="message">
+        <h1 id="status-msg" style="font-size: 40px;">DAILY GOAL REACHED!</h1>
+        <p>Press R to play a random map</p>
+    </div>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const TILE_SIZE = 16;
+        const WINDOW_WIDTH = 1280;
+        const WINDOW_HEIGHT = 720;
+        const MAX_ENEMIES = 300;
+        const MAX_ALLIES = 50;
+        const GRID_SIZE = 150;
+
+        canvas.width = WINDOW_WIDTH;
+        canvas.height = WINDOW_HEIGHT;
+
+        const COLORS = {
+            WALL: '#555555',
+            FLOOR: '#f2f2f2',
+            PLAYER: '#800000',
+            ENEMY: '#a020f0',
+            ALLY_ACTIVE: '#87ceeb',
+            ALLY_INACTIVE: '#808080',
+            TRAIL: '#87ceeb',
+            EXIT: '#ffd700',
+            BULLET: '#ffa500'
+        };
+
+        class Player {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+                this.trail = [{x, y}];
+                this.moveTimer = 0;
+                this.moveDelay = 120; // ms
+                this.lastDir = {x: 0, y: 1};
+            }
+
+            move(dx, dy, grid, trailSet) {
+                this.lastDir = {x: dx, y: dy};
+                const nx = this.x + dx;
+                const ny = this.y + dy;
+
+                if (nx >= 0 && nx < GRID_SIZE && ny >= 0 && ny < GRID_SIZE) {
+                    const key = `${nx},${ny}`;
+                    if (grid[key] !== 1 && !trailSet.has(key)) {
+                        this.x = nx;
+                        this.y = ny;
+                        this.trail.push({x: nx, y: ny});
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        class Enemy {
+            constructor(x, y, spawnDelay = 8000) {
+                this.x = x;
+                this.y = y;
+                this.moveTimer = 0;
+                this.moveDelay = 350;
+                this.spawnTimer = 0;
+                this.spawnDelay = spawnDelay;
+            }
+
+            update(dt, flowField, fallbackField, enemyPositions) {
+                this.moveTimer += dt;
+                this.spawnTimer += dt;
+
+                if (this.moveTimer >= this.moveDelay) {
+                    this.moveTimer = 0;
+                    const field = flowField[`${this.x},${this.y}`] !== undefined ? flowField : fallbackField;
+                    const currentDist = field[`${this.x},${this.y}`] ?? 999999;
+
+                    let possibleMoves = [];
+                    [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
+                        const nx = this.x + dx;
+                        const ny = this.y + dy;
+                        const key = `${nx},${ny}`;
+                        if (field[key] !== undefined) {
+                            const dist = field[key];
+                            if (dist < currentDist) {
+                                possibleMoves.push({pos: {x: nx, y: ny}, dist, occupied: enemyPositions.has(key)});
+                            }
+                        }
+                    });
+
+                    if (possibleMoves.length > 0) {
+                        const nonOccupied = possibleMoves.filter(m => !m.occupied);
+                        const choices = nonOccupied.length > 0 ? nonOccupied : possibleMoves;
+                        const minDist = Math.min(...choices.map(m => m.dist));
+                        const best = choices.filter(m => m.dist === minDist);
+                        const pick = best[Math.floor(Math.random() * best.length)].pos;
+                        this.x = pick.x;
+                        this.y = pick.y;
+                    }
+                }
+
+                if (this.spawnTimer >= this.spawnDelay) {
+                    this.spawnTimer = 0;
+                    const nextDelay = Math.max(2000, this.spawnDelay * 0.98);
+                    return new Enemy(this.x, this.y, nextDelay);
+                }
+                return null;
+            }
+        }
+
+        class Ally {
+            constructor(x, y, spawnDelay = 30000) {
+                this.x = x;
+                this.y = y;
+                this.active = false;
+                this.moveTimer = 0;
+                this.moveDelay = 150;
+                this.spawnTimer = 0;
+                this.spawnDelay = spawnDelay;
+                this.shootTimer = 0;
+                this.shootDelay = 1000;
+            }
+
+            update(dt, player, enemies, flowField, allyPositions) {
+                if (!this.active) {
+                    if (Math.abs(this.x - player.x) <= 1 && Math.abs(this.y - player.y) <= 1) {
+                        this.active = true;
+                    }
+                    return null;
+                }
+
+                this.moveTimer += dt;
+                this.spawnTimer += dt;
+                this.shootTimer += dt;
+
+                if (this.moveTimer >= this.moveDelay) {
+                    this.moveTimer = 0;
+                    const dist = flowField[`${this.x},${this.y}`] ?? 999999;
+                    if (dist > 2) {
+                        let moves = [];
+                        [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
+                            const nx = this.x + dx;
+                            const ny = this.y + dy;
+                            const key = `${nx},${ny}`;
+                            if (flowField[key] !== undefined) {
+                                const d = flowField[key];
+                                if (d < dist) {
+                                    const occupied = allyPositions.has(key) || (nx === player.x && ny === player.y);
+                                    moves.push({pos: {x: nx, y: ny}, dist: d, occupied});
+                                }
+                            }
+                        });
+                        if (moves.length > 0) {
+                            const nonOccupied = moves.filter(m => !m.occupied);
+                            const choices = nonOccupied.length > 0 ? nonOccupied : moves;
+                            const minDist = Math.min(...choices.map(m => m.dist));
+                            const best = choices.filter(m => m.dist === minDist);
+                            const pick = best[Math.floor(Math.random() * best.length)].pos;
+                            this.x = pick.x;
+                            this.y = pick.y;
+                        }
+                    }
+                }
+
+                if (this.shootTimer >= this.shootDelay && enemies.length > 0) {
+                    const nearest = enemies.reduce((prev, curr) => {
+                        const d1 = Math.abs(prev.x - this.x) + Math.abs(prev.y - this.y);
+                        const d2 = Math.abs(curr.x - this.x) + Math.abs(curr.y - this.y);
+                        return d1 < d2 ? prev : curr;
+                    });
+                    const d = Math.abs(nearest.x - this.x) + Math.abs(nearest.y - this.y);
+                    if (d < 10) {
+                        this.shootTimer = 0;
+                        const dx = nearest.x > this.x ? 1 : (nearest.x < this.x ? -1 : 0);
+                        const dy = nearest.y > this.y ? 1 : (nearest.y < this.y ? -1 : 0);
+                        if (dx !== 0 || dy !== 0) return new Bullet(this.x, this.y, dx, dy);
+                    }
+                }
+
+                if (this.spawnTimer >= this.spawnDelay) {
+                    this.spawnTimer = 0;
+                    return new Ally(this.x, this.y, this.spawnDelay);
+                }
+                return null;
+            }
+        }
+
+        class Bullet {
+            constructor(x, y, dx, dy) {
+                this.x = x;
+                this.y = y;
+                this.dx = dx;
+                this.dy = dy;
+                this.speed = 0.02; // tiles per ms
+                this.active = true;
+            }
+
+            update(dt, grid) {
+                this.x += this.dx * this.speed * dt;
+                this.y += this.dy * this.speed * dt;
+                const tx = Math.floor(this.x);
+                const ty = Math.floor(this.y);
+                if (tx < 0 || tx >= GRID_SIZE || ty < 0 || ty >= GRID_SIZE || grid[`${tx},${ty}`] === 1) {
+                    this.active = false;
+                }
+            }
+        }
+
+        class Game {
+            constructor() {
+                this.grid = {};
+                this.player = null;
+                this.enemies = [];
+                this.allies = [];
+                this.bullets = [];
+                this.flowField = {};
+                this.fallbackField = {};
+                this.exitPos = null;
+                this.gameOver = false;
+                this.message = "";
+                this.seed = 0;
+                this.camera = {x: 0, y: 0};
+                this.keys = {};
+
+                window.addEventListener('keydown', e => this.keys[e.key.toLowerCase()] = true);
+                window.addEventListener('keyup', e => {
+                    this.keys[e.key.toLowerCase()] = false;
+                    if (e.key.toLowerCase() === 'r') this.reset();
+                    if (e.key === ' ') this.shoot();
+                });
+
+                this.reset();
+                this.loop(0);
+            }
+
+            reset() {
+                this.seed = Math.floor(Math.random() * 1000000);
+                document.getElementById('seed').innerText = `Seed: ${this.seed}`;
+                this.generateWorld();
+                document.getElementById('gameover').style.display = 'none';
+                this.gameOver = false;
+            }
+
+            shoot() {
+                if (this.gameOver || !this.player) return;
+                this.bullets.push(new Bullet(this.player.x, this.player.y, this.player.lastDir.x, this.player.lastDir.y));
+            }
+
+            generateWorld() {
+                const rng = this.seededRNG(this.seed);
+                this.grid = {};
+                for (let x = 0; x < GRID_SIZE; x++) {
+                    for (let y = 0; y < GRID_SIZE; y++) {
+                        if (rng() < 0.45) this.grid[`${x},${y}`] = 1;
+                    }
+                }
+
+                for (let i = 0; i < 5; i++) this.smooth();
+                this.addFakeWalls(rng);
+                this.spawnEntities(rng);
+                this.updateFlowFields();
+            }
+
+            seededRNG(s) {
+                return function() {
+                    s = (s * 9301 + 49297) % 233280;
+                    return s / 233280;
+                };
+            }
+
+            smooth() {
+                let next = {};
+                for (let x = 0; x < GRID_SIZE; x++) {
+                    for (let y = 0; y < GRID_SIZE; y++) {
+                        let count = 0;
+                        for (let ox = -1; ox <= 1; ox++) {
+                            for (let oy = -1; oy <= 1; oy++) {
+                                if (ox === 0 && oy === 0) continue;
+                                const nx = x + ox, ny = y + oy;
+                                if (nx < 0 || nx >= GRID_SIZE || ny < 0 || ny >= GRID_SIZE || this.grid[`${nx},${ny}`] === 1) count++;
+                            }
+                        }
+                        if (count > 4) next[`${x},${y}`] = 1;
+                        else if (count < 4) delete next[`${x},${y}`];
+                        else if (this.grid[`${x},${y}`] === 1) next[`${x},${y}`] = 1;
+                    }
+                }
+                this.grid = next;
+            }
+
+            addFakeWalls(rng) {
+                for (let x = 0; x < GRID_SIZE; x++) {
+                    for (let y = 0; y < GRID_SIZE; y++) {
+                        if (!this.grid[`${x},${y}`]) {
+                            let wallNearby = false;
+                            for (let ox = -1; ox <= 1; ox++) {
+                                for (let oy = -1; oy <= 1; oy++) {
+                                    if (this.grid[`${x+ox},${y+oy}`] === 1) { wallNearby = true; break; }
+                                }
+                            }
+                            if (wallNearby && rng() < 0.1) this.grid[`${x},${y}`] = 2;
+                        }
+                    }
+                }
+            }
+
+            spawnEntities(rng) {
+                this.enemies = [];
+                this.allies = [];
+                this.bullets = [];
+                
+                for (let x = 0; x < GRID_SIZE; x++) {
+                    for (let y = 0; y < GRID_SIZE; y++) {
+                        if (this.grid[`${x},${y}`] !== 1) {
+                            this.player = new Player(x, y);
+                            break;
+                        }
+                    }
+                    if (this.player) break;
+                }
+
+                this.fallbackField = this.calculateBFS(false);
+
+                for (let x = GRID_SIZE - 1; x >= 0; x--) {
+                    for (let y = GRID_SIZE - 1; y >= 0; y--) {
+                        if (this.grid[`${x},${y}`] !== 1 && this.fallbackField[`${x},${y}`] !== undefined) {
+                            this.exitPos = {x, y};
+                            break;
+                        }
+                    }
+                    if (this.exitPos) break;
+                }
+
+                let eCount = 0;
+                while (eCount < 6) {
+                    const ex = Math.floor(rng() * GRID_SIZE);
+                    const ey = Math.floor(rng() * GRID_SIZE);
+                    if (this.grid[`${ex},${ey}`] !== 1 && Math.abs(ex-this.player.x) + Math.abs(ey-this.player.y) > 50) {
+                        if (this.fallbackField[`${ex},${ey}`] !== undefined) {
+                            this.enemies.push(new Enemy(ex, ey));
+                            eCount++;
+                        }
+                    }
+                }
+
+                let aCount = 0;
+                while (aCount < 12) {
+                    const ax = Math.floor(rng() * GRID_SIZE);
+                    const ay = Math.floor(rng() * GRID_SIZE);
+                    if (this.grid[`${ax},${ay}`] !== 1 && Math.abs(ax-this.player.x) + Math.abs(ay-this.player.y) > 15) {
+                        if (this.fallbackField[`${ax},${ay}`] !== undefined) {
+                            this.allies.push(new Ally(ax, ay));
+                            aCount++;
+                        }
+                    }
+                }
+            }
+
+            calculateBFS(respectTrails) {
+                const dists = {};
+                const q = [{x: this.player.x, y: this.player.y, d: 0}];
+                dists[`${this.player.x},${this.player.y}`] = 0;
+                const trailSet = respectTrails ? new Set(this.player.trail.map(p => `${p.x},${p.y}`)) : new Set();
+                
+                let head = 0;
+                while (head < q.length) {
+                    const {x, y, d} = q[head++];
+                    [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
+                        const nx = x + dx, ny = y + dy;
+                        const key = `${nx},${ny}`;
+                        if (nx >= 0 && nx < GRID_SIZE && ny >= 0 && ny < GRID_SIZE && dists[key] === undefined) {
+                            if (this.grid[key] !== 1 && !trailSet.has(key)) {
+                                dists[key] = d + 1;
+                                q.push({x: nx, y: ny, d: d + 1});
+                            }
+                        }
+                    });
+                }
+                return dists;
+            }
+
+            updateFlowFields() {
+                this.flowField = this.calculateBFS(true);
+                this.fallbackField = this.calculateBFS(false);
+            }
+
+            update(dt) {
+                if (this.gameOver) return;
+
+                const ePos = new Set(this.enemies.map(e => `${e.x},${e.y}`));
+                let newEnemies = [];
+                this.enemies.forEach(e => {
+                    const res = e.update(dt, this.flowField, this.fallbackField, ePos);
+                    if (res && this.enemies.length + newEnemies.length < MAX_ENEMIES) newEnemies.push(res);
+                    if (e.x === this.player.x && e.y === this.player.y) this.endGame("CAUGHT BY THE VIRUS!", false);
+                });
+                this.enemies.push(...newEnemies);
+
+                const aPos = new Set(this.allies.map(a => `${a.x},${a.y}`));
+                let nextAllies = [];
+                this.allies.forEach(a => {
+                    const res = a.update(dt, this.player, this.enemies, this.flowField, aPos);
+                    if (res instanceof Bullet) this.bullets.push(res);
+                    else if (res instanceof Ally && this.allies.length + nextAllies.length < MAX_ALLIES) nextAllies.push(res);
+                });
+                this.allies.push(...nextAllies);
+
+                this.bullets.forEach(b => {
+                    b.update(dt, this.grid);
+                    const tx = Math.floor(b.x), ty = Math.floor(b.y);
+                    const ei = this.enemies.findIndex(e => e.x === tx && e.y === ty);
+                    if (ei !== -1) {
+                        this.enemies.splice(ei, 1);
+                        b.active = false;
+                    }
+                });
+                this.bullets = this.bullets.filter(b => b.active);
+
+                this.player.moveTimer += dt;
+                let dx = 0, dy = 0;
+                if (this.keys['w'] || this.keys['arrowup']) dy = -1;
+                else if (this.keys['s'] || this.keys['arrowdown']) dy = 1;
+                else if (this.keys['a'] || this.keys['arrowleft']) dx = -1;
+                else if (this.keys['d'] || this.keys['arrowright']) dx = 1;
+
+                if ((dx !== 0 || dy !== 0) && this.player.moveTimer >= this.player.moveDelay) {
+                    const trailSet = new Set(this.player.trail.map(p => `${p.x},${p.y}`));
+                    if (this.player.move(dx, dy, this.grid, trailSet)) {
+                        this.player.moveTimer = 0;
+                        this.updateFlowFields();
+                        if (this.player.x === this.exitPos.x && this.player.y === this.exitPos.y) this.endGame("DAILY GOAL REACHED!", true);
+                    }
+                }
+
+                this.camera.x = this.player.x * TILE_SIZE - WINDOW_WIDTH / 2;
+                this.camera.y = this.player.y * TILE_SIZE - WINDOW_HEIGHT / 2;
+                
+                document.getElementById('enemies').innerText = `Enemies: ${this.enemies.length}`;
+            }
+
+            endGame(msg, win) {
+                this.gameOver = true;
+                const el = document.getElementById('gameover');
+                el.style.display = 'block';
+                document.getElementById('status-msg').innerText = msg;
+                document.getElementById('status-msg').style.color = win ? COLORS.EXIT : 'red';
+            }
+
+            draw() {
+                ctx.fillStyle = COLORS.WALL;
+                ctx.fillRect(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT);
+
+                ctx.save();
+                ctx.translate(-this.camera.x, -this.camera.y);
+
+                const minX = Math.floor(this.camera.x / TILE_SIZE) - 1;
+                const maxX = Math.ceil((this.camera.x + WINDOW_WIDTH) / TILE_SIZE) + 1;
+                const minY = Math.floor(this.camera.y / TILE_SIZE) - 1;
+                const maxY = Math.ceil((this.camera.y + WINDOW_HEIGHT) / TILE_SIZE) + 1;
+
+                for (let x = Math.max(0, minX); x < Math.min(GRID_SIZE, maxX); x++) {
+                    for (let y = Math.max(0, minY); y < Math.min(GRID_SIZE, maxY); y++) {
+                        if (!this.grid[`${x},${y}`]) {
+                            ctx.fillStyle = COLORS.FLOOR;
+                            ctx.fillRect(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                        }
+                    }
+                }
+
+                ctx.fillStyle = COLORS.EXIT;
+                ctx.fillRect(this.exitPos.x * TILE_SIZE, this.exitPos.y * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+
+                this.allies.forEach(a => {
+                    ctx.fillStyle = a.active ? COLORS.ALLY_ACTIVE : COLORS.ALLY_INACTIVE;
+                    ctx.fillRect(a.x * TILE_SIZE, a.y * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                });
+
+                this.enemies.forEach(e => {
+                    ctx.fillStyle = COLORS.ENEMY;
+                    ctx.fillRect(e.x * TILE_SIZE, e.y * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                });
+
+                ctx.fillStyle = COLORS.BULLET;
+                this.bullets.forEach(b => {
+                    ctx.beginPath();
+                    ctx.arc(b.x * TILE_SIZE + TILE_SIZE/2, b.y * TILE_SIZE + TILE_SIZE/2, 3, 0, Math.PI*2);
+                    ctx.fill();
+                });
+
+                if (this.player) {
+                    ctx.strokeStyle = COLORS.TRAIL;
+                    ctx.lineWidth = 4;
+                    ctx.beginPath();
+                    this.player.trail.forEach((p, i) => {
+                        const px = p.x * TILE_SIZE + TILE_SIZE/2;
+                        const py = p.y * TILE_SIZE + TILE_SIZE/2;
+                        if (i === 0) ctx.moveTo(px, py);
+                        else ctx.lineTo(px, py);
+                    });
+                    ctx.stroke();
+                    ctx.fillStyle = COLORS.PLAYER;
+                    ctx.fillRect(this.player.x * TILE_SIZE, this.player.y * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                }
+
+                ctx.restore();
+            }
+
+            loop(time) {
+                const dt = time - (this.lastTime || time);
+                this.lastTime = time;
+                this.update(dt);
+                this.draw();
+                requestAnimationFrame(t => this.loop(t));
+            }
+        }
+
+        new Game();
+    </script>
+</body>
+</html>
